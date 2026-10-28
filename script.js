@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-local-storage-quota-fix-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-elvan-500g-excel-alias-01";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -350,7 +350,7 @@
     const afterPallet = abs % unitsPerPallet;
     const boxes = Math.floor(afterPallet / def.unitsPerBox);
     const eaches = afterPallet % def.unitsPerBox;
-    return { pallets: pallets * sign, boxes, eaches };
+    return { pallets: pallets * sign, boxes: boxes * sign, eaches: eaches * sign };
   }
 
   function getUnitLabels(sku) {
@@ -365,7 +365,7 @@
 
   function formatStock(sku, units) {
     sku = canonicalSku(sku);
-    if ((isNurungjiBox12Sku(sku) || isCandyFiveSku(sku)) && units < 0) return `-(${formatStock(sku, Math.abs(units))})`;
+    if (INVENTORY_DEFS[sku] && units < 0) return `-(${formatStock(sku, Math.abs(units))})`;
     const n = normalizeUnits(sku, units);
     const labels = getUnitLabels(sku);
     const parts = [];
@@ -6584,7 +6584,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-local-storage-quota-fix-01",
+    cacheVersion: "reborn-elvan-500g-excel-alias-01",
     functionCalled: {
       collect: false,
       stockout: false,
@@ -9298,7 +9298,7 @@ function openInventoryItemDetail(sku) {
       "500뻥이요(35g)": ["[red]뻥이요(35g)"], "뻥이요 골드(60g)": ["[red]뻥이요(60g)"], "허니뻥이요(50g)": ["[yellow]뻥이요(50g)"],
       "블랙 하몽 크래커(294g)": ["[black]크래커(294g)"],
       "커피캔디 175g": ["커피(175g)"], "커피캔디 통 612.5g": ["커피통(612.5g)"], "커피캔디 210g": ["커피(210g)"],
-      "비타캔디 100g": ["candy(100g)"], "엘반 트러플초콜렛 500g": ["[elvan]truffle"],
+      "비타캔디 100g": ["candy(100g)"], "엘반 트러플초콜렛 500g": ["[elvan](500g)truffle", "[elvan]truffle"],
       "엘반 트러플초콜렛 900g": ["[elvan](900g)"]
     };
     return base === normalizedText(sku) || (aliases[sku] || []).includes(base);
@@ -9711,7 +9711,7 @@ function openInventoryItemDetail(sku) {
       [/^커피\(175g\)x((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "커피캔디 175g"],
       [/^커피통\(612\.5g\)x((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "커피캔디 통 612.5g"],
       [/^candy\(100g\)x((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "비타캔디 100g"],
-      [/^\[elvan\]trufflex((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "엘반 트러플초콜렛 500g"],
+      [/^\[elvan\](?:\(500g\))?trufflex((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "엘반 트러플초콜렛 500g"],
       [/^\[elvan\]\(900g\)x((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "엘반 트러플초콜렛 900g"],
       [/^커피\(210g\)x((?:[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+))(?:개)?$/, "커피캔디 210g"]
     ];
