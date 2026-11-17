@@ -8,6 +8,7 @@
   const text = value => String(value ?? "").trim();
   const header = value => text(value).replace(/\s+/g, "");
   const validId = value => typeof value === "string" && text(value) !== "" && !/^(?:0+|-|n\/?a|null|undefined)$/i.test(text(value));
+  const validPostalId = value => validId(value) || (Number.isInteger(value) && value >= 10000 && value <= 99999);
   const finiteMoney = value => {
     if (typeof value === "number") return Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
     const raw = text(value);
@@ -98,7 +99,7 @@
       if (amount !== null && safeAdd(amountRawSum, amount)) amountRawSum += amount; else amountsValid = false;
       if (extra !== null && safeAdd(extraRawSum, extra)) extraRawSum += extra; else amountsValid = false;
       const identityColumns = [0, 2, 3, 4, 5, 10, 20];
-      const paymentValid = identityColumns.every(column => validId(row[column])) && amount !== null && extra !== null;
+      const paymentValid = identityColumns.every(column => column === 4 ? validPostalId(row[column]) : validId(row[column])) && amount !== null && extra !== null;
       if (!paymentValid) { paymentRowsInvalid++; addIssue(rowNumber, "결제 식별정보 또는 I/X 금액 확인 필요"); }
       const paymentKey = paymentValid ? JSON.stringify([text(row[2]), text(row[10])]) : "invalid-row-" + rowNumber;
       const identity = JSON.stringify([0, 3, 4, 5, 20].map(column => text(row[column])));

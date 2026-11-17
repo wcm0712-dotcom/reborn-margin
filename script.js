@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-elvan-500g-excel-alias-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-excel-postcode-fix-01";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -6584,7 +6584,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-elvan-500g-excel-alias-01",
+    cacheVersion: "reborn-excel-postcode-fix-01",
     functionCalled: {
       collect: false,
       stockout: false,
