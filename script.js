@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-excel-postcode-fix-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-sync-baseline-fix-01";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -507,6 +507,7 @@
   let lastLocalSaveOk = true;
   let localBackupSaveOk = true;
   let localBackupLoadFailed = false, localUndoLoadFailed = false, localUndoSaveOk = true;
+  let loadedBaselineRaw = null;
   let state = loadState();
   let lastOrderAnalysis = null;
   let orderWorkbookSession = null;
@@ -866,6 +867,7 @@
           normalized.laborCostSyncMeta = markLaborCostSyncMeta("legacy-local", legacyRecords, normalized.laborCostSyncMeta);
         }
       }
+      loadedBaselineRaw = differentBusinessFields(parsed, normalized).length ? null : raw;
       return normalized;
     } catch (error) {
       localStateLoadFailed = true;
@@ -2071,7 +2073,8 @@
       syncFromSupabase({ silent: true });
     });
 
-    const { data } = await client.auth.getSession();
+    const { data, error: sessionError } = await client.auth.getSession();
+    if (sessionError) throw sessionError;
     adminSession = data?.session || null;
 
     if (adminSession && !isAllowedAdminUser(adminSession.user)) {
@@ -2124,9 +2127,14 @@
     if (dot) dot.className = "sync-dot " + (kind || "muted");
     if (label) label.textContent = text || "동기화 대기";
     if (desc) desc.textContent = detail || "";
-    if (retryButton) retryButton.hidden = !(kind === "bad" && isEditorSession());
+    if (retryButton) {
+      retryButton.hidden = !isEditorSession() || !(kind === "bad" || (kind === "warn" && cloudDirty));
+      retryButton.textContent = cloudConflict || !remoteStateToken ? "DB 기준 대조 (읽기 전용)" : "DB 저장 재시도";
+    }
     const reloadButton = $("reloadRemoteState");
     if (reloadButton) reloadButton.hidden = !(cloudConflict && isEditorSession());
+    const compareDownload = $("downloadDbComparison");
+    if (compareDownload) compareDownload.hidden = !(cloudConflict && !supabaseBusy && isEditorSession());
   }
 
   function setSyncBusy(isBusy) {
@@ -2140,6 +2148,8 @@
     if (retryButton) retryButton.disabled = isBusy;
     const reloadButton = $("reloadRemoteState");
     if (reloadButton) reloadButton.disabled = isBusy;
+    const compareDownload = $("downloadDbComparison");
+    if (compareDownload) compareDownload.hidden = !(cloudConflict && !isBusy && isEditorSession());
   }
 
   function setSyncTimes({ lastAt, remoteAt } = {}) {
@@ -2198,13 +2208,13 @@
       return false;
     }
     if (supabaseBusy) {
-      queueSupabaseAppStateSave(reason);
+      scheduleSupabaseSave(reason);
       return false;
     }
     if (cloudConflict || !remoteStateToken) {
       cloudConflict = true;
       lastFailedSupabaseReason = reason;
-      setSyncStatus("bad", "저장 보류", "DB 기준값을 먼저 확인해야 합니다. 현재 변경은 유지됩니다. JSON 백업 후 DB 최신값 불러오기를 선택하세요.");
+      setSyncStatus("bad", "저장 보류", "현재 변경을 유지했습니다. JSON 백업을 보관하고 ‘DB 기준 대조’를 눌러 양쪽 자료를 변경 없이 비교하세요.");
       return false;
     }
     const now = new Date(Math.max(Date.now(), toTimeValue(remoteStateToken) + 1)).toISOString();
@@ -2275,6 +2285,10 @@
     if (ADMIN_AUTH_CONFIG.enabled && !isEditorSession()) return;
     cloudDirty = true;
     stateEditGeneration += 1;
+    scheduleSupabaseSave(reason);
+  }
+
+  function scheduleSupabaseSave(reason) {
     supabaseSaveReason = reason || supabaseSaveReason || "저장";
     clearTimeout(supabaseSaveTimer);
     supabaseSaveTimer = setTimeout(() => {
@@ -2351,6 +2365,67 @@
     }, 0);
   }
 
+  function equalJsonValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== "object" || typeof right !== "object" || Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && equalJsonValue(left[key], right[key]));
+  }
+
+  function differentBusinessFields(left, right) {
+    return [...new Set([...Object.keys(left), ...Object.keys(right)])].filter(key => key !== "updatedAt" && key !== "cloudMeta" &&
+      (!Object.hasOwn(left, key) || !Object.hasOwn(right, key) || !equalJsonValue(left[key], right[key])));
+  }
+
+  async function compareSupabaseBaseline() {
+    if (!isEditorSession() || supabaseBusy) return false;
+    const client = getSupabaseClient();
+    if (!client || localStateLoadFailed) {
+      setSyncStatus("bad", "대조 불가", "브라우저 자료 또는 DB 연결을 확인할 수 없습니다. 창을 유지하고 JSON 백업을 보관하세요.");
+      return false;
+    }
+    const generation = stateEditGeneration;
+    cloudConflict = true;
+    clearTimeout(supabaseSaveTimer);
+    setSyncBusy(true);
+    setSyncStatus("checking", "기준 대조 중", "현재 자료와 DB를 읽기 전용으로 대조합니다.");
+    try {
+      const { data, error } = await client.from(SUPABASE_CONFIG.appStateTable).select("data,updated_at").eq("id", SUPABASE_CONFIG.appStateRowId).maybeSingle();
+      if (error) throw error;
+      if (!isEditorSession() || generation !== stateEditGeneration) {
+        setSyncStatus("bad", "대조 보류", "대조 중 권한 또는 입력이 바뀌었습니다. 현재 자료를 유지했습니다.");
+        return false;
+      }
+      if (!data?.updated_at || !toTimeValue(data.updated_at)) throw new Error("Missing DB revision");
+      const remote = validateBackupState(data.data?.state ?? data.data);
+      const differences = differentBusinessFields(buildAppStatePayload("대조"), remote);
+      setSyncTimes({remoteAt: data.updated_at});
+      if (differences.length && (!cloudDirty || !generation || remoteStateToken || pendingCloudWrite || !loadedBaselineRaw ||
+          differentBusinessFields(window.RebornLocalStore.parse(loadedBaselineRaw), remote).length)) {
+        const labels = {stock:"재고", pallets:"파렛", history:"입출고 이력", productCosts:"원가", appliedOrderFiles:"차감 파일", orderStats:"주문 통계", adminActionLogs:"관리 이력", laborCostRecords:"용역비"};
+        setSyncStatus("bad", "업무 자료 다름", "차이: " + differences.map(key => labels[key] || key).join(", ") + ". 어느 쪽도 변경하지 않았습니다. 현재 JSON을 보관하고 DB 자료와 대조한 뒤 사용할 쪽을 결정하세요.");
+        return false;
+      }
+      remoteStateToken = data.updated_at;
+      loadedBaselineRaw = null;
+      pendingCloudWrite = null;
+      cloudConflict = false;
+      cloudDirty = differences.length > 0;
+      if (!cloudDirty) setSyncTimes({lastAt: new Date().toISOString()});
+      lastFailedSupabaseReason ||= "기준 대조 후 저장";
+      const localOk = lastLocalSaveOk && localBackupSaveOk && localUndoSaveOk;
+      setSyncStatus(cloudDirty || !localOk ? "warn" : "ok", cloudDirty ? "기준 확인·저장 대기" : "DB 내용 일치",
+        cloudDirty ? "편집 전 자료가 DB와 일치합니다. 현재 변경을 반영하려면 ‘DB 저장 재시도’를 누르세요." :
+        localOk ? "현재 업무 자료가 DB와 일치합니다. 다시 저장하거나 입출고를 반복할 필요가 없습니다." : "DB 업무 자료는 일치하지만 브라우저 저장 또는 복구 백업을 확인해야 합니다. JSON 백업을 보관하세요.");
+      return true;
+    } catch {
+      setSyncStatus("bad", "기준 확인 실패", "DB 조회 또는 자료 형식을 확인할 수 없습니다. 아무 자료도 덮어쓰지 않았습니다. 연결과 권한을 확인한 뒤 다시 대조하세요.");
+      return false;
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
   async function syncFromSupabase(options = {}) {
     const { forcePull = false, silent = false } = options;
     if (supabaseBusy) return;
@@ -2393,7 +2468,8 @@
       }
       if (!forcePull && isEditorSession() && hasLocalSavedState() && !remoteStateToken && toTimeValue(localAt) > toTimeValue(remoteAt)) {
         cloudConflict = true;
-        setSyncStatus("bad", "로컬 변경 대조 필요", "브라우저의 더 최신 자료를 자동 업로드하지 않습니다. JSON 백업 후 DB 최신값과 대조하세요.");
+        setSyncTimes({remoteAt});
+        setSyncStatus("bad", "로컬 변경 대조 필요", "브라우저의 더 최신 자료를 자동 업로드하지 않습니다. JSON 백업을 보관하고 ‘DB 기준 대조’를 누르세요.");
         return;
       }
       const shouldApplyRemote = forcePull || !hasLocalSavedState() || !remoteStateToken || remoteAt !== remoteStateToken || (ADMIN_AUTH_CONFIG.enabled && !isEditorSession());
@@ -2404,6 +2480,7 @@
         localStateLoadFailed = false;
         setLocalStorageItem(STORAGE_KEY, JSON.stringify(state), "syncFromSupabase");
         remoteStateToken = data.updated_at;
+        loadedBaselineRaw = null;
         cloudDirty = false;
         cloudConflict = false;
         pendingCloudWrite = null;
@@ -2467,9 +2544,23 @@
       select.addEventListener("change", () => setAutoSyncInterval(select.value));
     }
 
-    $("syncNow")?.addEventListener("click", () => syncFromSupabase({ forcePull: false }));
+    $("syncNow")?.addEventListener("click", () => isEditorSession() && (cloudConflict || (cloudDirty && !remoteStateToken)) ? compareSupabaseBaseline() : syncFromSupabase({ forcePull: false }));
     $("retryLocalPersistence")?.addEventListener("click", retryLocalPersistence);
-    $("retrySupabaseSave")?.addEventListener("click", () => saveSupabaseAppState(lastFailedSupabaseReason || "저장 재시도"));
+    $("downloadDbComparison")?.addEventListener("click", async () => {
+      if (!isEditorSession() || supabaseBusy || !cloudConflict) return;
+      setSyncBusy(true);
+      try {
+        const {data, error} = await getSupabaseClient().from(SUPABASE_CONFIG.appStateTable).select("data,updated_at").eq("id", SUPABASE_CONFIG.appStateRowId).maybeSingle();
+        if (error || !data?.updated_at) throw new Error("DB snapshot unavailable");
+        const snapshot = validateBackupState(data.data?.state ?? data.data);
+        if (isEditorSession()) downloadStateSnapshot(snapshot, "reborn-wms-db-comparison", {dbUpdatedAt:data.updated_at});
+      } catch {
+        setSyncStatus("bad", "DB 대조본 다운로드 실패", "DB 조회 또는 파일 생성을 확인할 수 없습니다. 현재 변경은 유지됩니다.");
+      } finally {
+        setSyncBusy(false);
+      }
+    });
+    $("retrySupabaseSave")?.addEventListener("click", () => cloudConflict || !remoteStateToken ? compareSupabaseBaseline() : saveSupabaseAppState(lastFailedSupabaseReason || "저장 재시도"));
     $("reloadRemoteState")?.addEventListener("click", async () => {
       if (!requireEditor("DB 최신값 불러오기")) return;
       if (!confirm("현재 화면을 JSON 백업으로 내려받은 뒤 DB 최신값을 불러옵니다. 현재의 미반영 변경은 자동 병합되지 않습니다. 계속할까요?")) return;
@@ -6584,7 +6675,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-excel-postcode-fix-01",
+    cacheVersion: "reborn-sync-baseline-fix-01",
     functionCalled: {
       collect: false,
       stockout: false,
@@ -10177,12 +10268,16 @@ function openInventoryItemDetail(sku) {
 
   function exportBackup() {
     if (!requireEditor("백업 파일 받기")) return;
-    const payload = { exportedAt: new Date().toISOString(), appVersion: window.__REBORN_LOADED_SCRIPT_VERSION__, backupFormat: 1, state };
+    downloadStateSnapshot(state, "reborn-wms-backup");
+  }
+
+  function downloadStateSnapshot(snapshot, prefix, metadata = {}) {
+    const payload = { exportedAt: new Date().toISOString(), appVersion: window.__REBORN_LOADED_SCRIPT_VERSION__, backupFormat: 1, ...metadata, state:snapshot };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `reborn-wms-backup-${todayKey()}.json`;
+    link.download = `${prefix}-${todayKey()}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -10316,8 +10411,15 @@ function openInventoryItemDetail(sku) {
     runStartupStep("WMS", initWms);
     runStartupStep("excel count calculator", initExcelCountCalculator);
     runStartupStep("accounting evidence", () => window.RebornEvidenceUI?.init({getClient:getSupabaseClient,isAdmin:isEditorSession}));
-    runStartupStep("Supabase sync", initSupabaseSync);
     runStartupStep("admin login reveal", initAdminLoginReveal);
-    runStartupStep("admin auth", initAdminAuth);
+    runStartupStep("admin auth and sync", async () => {
+      try {
+        await initAdminAuth();
+      } catch (error) {
+        setSyncStatus("bad", "인증 확인 실패", "현재 자료는 유지합니다. JSON 백업을 보관하고 연결 상태를 확인하세요.");
+        throw error;
+      }
+      initSupabaseSync();
+    });
   });
 })();
