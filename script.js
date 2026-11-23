@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-sync-baseline-fix-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-sync-reviewed-pair-01";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -2135,6 +2135,12 @@
     if (reloadButton) reloadButton.hidden = !(cloudConflict && isEditorSession());
     const compareDownload = $("downloadDbComparison");
     if (compareDownload) compareDownload.hidden = !(cloudConflict && !supabaseBusy && isEditorSession());
+    updatePairReviewButton();
+  }
+
+  function updatePairReviewButton() {
+    const button = $("reviewSavedPair");
+    if (button) button.hidden = !(isEditorSession() && cloudConflict && !supabaseBusy && !pendingCloudWrite && !localStateLoadFailed);
   }
 
   function setSyncBusy(isBusy) {
@@ -2150,6 +2156,7 @@
     if (reloadButton) reloadButton.disabled = isBusy;
     const compareDownload = $("downloadDbComparison");
     if (compareDownload) compareDownload.hidden = !(cloudConflict && !isBusy && isEditorSession());
+    updatePairReviewButton();
   }
 
   function setSyncTimes({ lastAt, remoteAt } = {}) {
@@ -2377,6 +2384,100 @@
       (!Object.hasOwn(left, key) || !Object.hasOwn(right, key) || !equalJsonValue(left[key], right[key])));
   }
 
+  function appendedRecords(local, remote, limit) {
+    if (!Array.isArray(local) || !Array.isArray(remote) || !remote.length) return null;
+    const count = local.findIndex(row => equalJsonValue(row, remote[0]));
+    if (count < 0 || local.length !== Math.min(limit, remote.length + count)) return null;
+    if (!local.slice(count).every((row, index) => equalJsonValue(row, remote[index]))) return null;
+    return local.slice(0, count);
+  }
+
+  function reviewOrderContinuation(local, remote) {
+    const allowed = ["stock", "history", "appliedOrderFiles", "adminActionLogs", "orderStats"];
+    if (!local.cloudMeta?.writeId || !equalJsonValue(local.cloudMeta, remote.cloudMeta) ||
+        differentBusinessFields(local, remote).some(key => !allowed.includes(key)) ||
+        !equalJsonValue(Object.keys(local.stock).sort(), Object.keys(remote.stock).sort())) return null;
+    const moves = appendedRecords(local.history, remote.history, 500);
+    const files = appendedRecords(local.appliedOrderFiles, remote.appliedOrderFiles, APPLIED_ORDER_HISTORY_LIMIT);
+    const actions = appendedRecords(local.adminActionLogs, remote.adminActionLogs, ADMIN_ACTION_LOG_STORAGE_LIMIT);
+    const stats = appendedRecords(local.orderStats, remote.orderStats, 2000);
+    if (moves?.length !== 1 || files?.length !== 1 || stats?.length !== 1 || !actions?.length) return null;
+    const file = files[0], move = moves[0], stat = stats[0];
+    if (move.source !== "excelOrderDeduction" || file.source !== move.source || !file.fingerprint ||
+        remote.appliedOrderFiles.some(previous => previous.fingerprint === file.fingerprint || previous.id === file.id) ||
+        remote.history.some(previous => previous.id === move.id) ||
+        !Number.isSafeInteger(file.orderRows) || file.orderRows <= 0 || file.orderRows !== stat.orderRows ||
+        file.paymentGroupCount !== stat.paymentGroupCount || file.paymentUniqueSum !== stat.paymentUniqueSum) return null;
+    const orderActions = actions.filter(row => row.source === move.source);
+    if (orderActions.length !== 1 || orderActions[0].qty !== file.orderRows || !equalJsonValue(move.details, orderActions[0].details)) return null;
+    if (!Array.isArray(move.details) || !move.details.length) return null;
+    const delta = new Map(), boxes = [], manual = [];
+    for (const action of actions.slice().reverse()) {
+      if (action === orderActions[0]) {
+        for (const item of move.details) {
+          if (!Object.hasOwn(remote.stock,item.sku) || item.direction !== "out" || !Number.isSafeInteger(item.units) || item.units <= 0) return null;
+          delta.set(item.sku,(delta.get(item.sku) || 0) - item.units);
+        }
+        continue;
+      }
+      if (action.source === "importBackup" && action.qty === 0) continue;
+      if (action.actionType !== "manual_adjust" || action.details?.length !== 1) return null;
+      const sku = action.itemName, detail = action.details[0];
+      if (!Object.hasOwn(remote.stock,sku) || !Number.isSafeInteger(action.qty) || detail.itemName !== sku ||
+          detail.beforeUnits !== remote.stock[sku].units + (delta.get(sku) || 0) || detail.afterUnits - detail.beforeUnits !== action.qty) return null;
+      delta.set(sku,(delta.get(sku) || 0) + action.qty);
+      manual.push(sku + " " + action.qty);
+    }
+    for (const [sku, item] of Object.entries(local.stock)) {
+      const prior = remote.stock[sku];
+      if (!equalJsonValue({...item,units:prior.units},prior)) return null;
+      const remainder = item.units - prior.units - (delta.get(sku) || 0);
+      if (!remainder) continue;
+      if (!["박스 소","박스 중","박스 대","박스 특대"].includes(sku) || remainder > 0) return null;
+      boxes.push(sku + " " + remainder);
+    }
+    return [file.fileName + " (" + file.orderRows + "행)", ...manual, ...boxes].join(" / ");
+  }
+
+  async function saveReviewedPair(files) {
+    if (!isEditorSession() || !cloudConflict || supabaseBusy || pendingCloudWrite || localStateLoadFailed) return false;
+    const client = getSupabaseClient(), generation = stateEditGeneration;
+    let problem = "현재 브라우저 백업과 DB 대조본 JSON을 하나씩 선택하세요.";
+    setSyncBusy(true);
+    try {
+      if (files.length !== 2 || files.some(file => file.size > 20 * 1024 * 1024)) throw new Error();
+      const pair = [];
+      for (const file of files) pair.push(JSON.parse(await file.text()));
+      const local = pair.find(doc => doc?.backupFormat === 1 && !Object.hasOwn(doc,"dbUpdatedAt"));
+      const db = pair.find(doc => doc?.backupFormat === 1 && typeof doc.dbUpdatedAt === "string" && toTimeValue(doc.dbUpdatedAt));
+      if (!local || !db) throw new Error();
+      problem = "백업 형식 또는 작업 이력이 확인되지 않습니다. 원본을 보관하고 개별 대조하세요.";
+      validateBackupState(local.state);
+      validateBackupState(db.state);
+      const summary = reviewOrderContinuation(local.state, db.state);
+      if (!summary) throw new Error();
+      problem = "선택한 백업과 현재 브라우저 내용 또는 권한이 다릅니다. 가져오기로 덮어쓰지 말고 현재 백업을 다시 대조하세요.";
+      if (!isEditorSession() || generation !== stateEditGeneration || !equalJsonValue(state, local.state) || differentBusinessFields(buildAppStatePayload("대조"), local.state).length) throw new Error();
+      problem = "현재 DB를 확인하지 못했거나 대조 이후 자료가 바뀌었습니다. 두 자료를 다시 내려받아 대조하세요.";
+      const {data, error} = await client.from(SUPABASE_CONFIG.appStateTable).select("data,updated_at").eq("id", SUPABASE_CONFIG.appStateRowId).maybeSingle();
+      if (error || data?.updated_at !== db.dbUpdatedAt || !equalJsonValue(data?.data?.state ?? data?.data, db.state) ||
+          !isEditorSession() || generation !== stateEditGeneration || !equalJsonValue(state, local.state)) throw new Error();
+      if (!confirm("현재 브라우저 백업의 변경을 DB에 저장할까요?\n" + summary +
+          "\n주문과 수동 조정이 올바르고 포장박스 수량을 확인한 경우에만 진행하세요. 차감은 다시 실행되지 않습니다. 취소하면 양쪽 모두 그대로입니다.")) return false;
+      clearTimeout(supabaseSaveTimer);
+      remoteStateToken = data.updated_at;
+      loadedBaselineRaw = null;
+      cloudConflict = false;
+      cloudDirty = true;
+    } catch {
+      setSyncStatus("bad", "반영 보류", problem + " 어느 쪽도 덮어쓰지 않았습니다.");
+      return false;
+    } finally {
+      setSyncBusy(false);
+    }
+    return saveSupabaseAppState("검토한 브라우저 자료 반영");
+  }
+
   async function compareSupabaseBaseline() {
     if (!isEditorSession() || supabaseBusy) return false;
     const client = getSupabaseClient();
@@ -2403,7 +2504,7 @@
       if (differences.length && (!cloudDirty || !generation || remoteStateToken || pendingCloudWrite || !loadedBaselineRaw ||
           differentBusinessFields(window.RebornLocalStore.parse(loadedBaselineRaw), remote).length)) {
         const labels = {stock:"재고", pallets:"파렛", history:"입출고 이력", productCosts:"원가", appliedOrderFiles:"차감 파일", orderStats:"주문 통계", adminActionLogs:"관리 이력", laborCostRecords:"용역비"};
-        setSyncStatus("bad", "업무 자료 다름", "차이: " + differences.map(key => labels[key] || key).join(", ") + ". 어느 쪽도 변경하지 않았습니다. 현재 JSON을 보관하고 DB 자료와 대조한 뒤 사용할 쪽을 결정하세요.");
+        setSyncStatus("bad", "업무 자료 다름", "차이: " + differences.map(key => labels[key] || key).join(", ") + ". 어느 쪽도 변경하지 않았습니다. 브라우저 백업과 DB 대조본을 보관하세요. 브라우저의 추가 주문 차감을 확인했다면 ‘백업 2개 확인 후 브라우저 자료 반영’을 선택하세요.");
         return false;
       }
       remoteStateToken = data.updated_at;
@@ -2546,6 +2647,14 @@
 
     $("syncNow")?.addEventListener("click", () => isEditorSession() && (cloudConflict || (cloudDirty && !remoteStateToken)) ? compareSupabaseBaseline() : syncFromSupabase({ forcePull: false }));
     $("retryLocalPersistence")?.addEventListener("click", retryLocalPersistence);
+    $("reviewSavedPair")?.addEventListener("click", () => {
+      if (isEditorSession() && cloudConflict && !supabaseBusy) $("reviewSavedFiles")?.click();
+    });
+    $("reviewSavedFiles")?.addEventListener("change", event => {
+      const files = Array.from(event.target.files || []);
+      event.target.value = "";
+      if (files.length) saveReviewedPair(files);
+    });
     $("downloadDbComparison")?.addEventListener("click", async () => {
       if (!isEditorSession() || supabaseBusy || !cloudConflict) return;
       setSyncBusy(true);
@@ -6675,7 +6784,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-sync-baseline-fix-01",
+    cacheVersion: "reborn-sync-reviewed-pair-01",
     functionCalled: {
       collect: false,
       stockout: false,
