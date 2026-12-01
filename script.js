@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-sync-reviewed-pair-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-manual-sync-fix-01";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -2439,6 +2439,33 @@
     return [file.fileName + " (" + file.orderRows + "행)", ...manual, ...boxes].join(" / ");
   }
 
+  function reviewManualContinuation(local, remote) {
+    if (differentBusinessFields(local, remote).some(key => !["stock", "adminActionLogs"].includes(key)) ||
+        !equalJsonValue(Object.keys(local.stock).sort(), Object.keys(remote.stock).sort())) return null;
+    const previous = remote.adminActionLogs;
+    const actions = previous.length ? appendedRecords(local.adminActionLogs, previous, ADMIN_ACTION_LOG_STORAGE_LIMIT) : local.adminActionLogs;
+    if (!Array.isArray(actions) || !actions.length || actions.length >= ADMIN_ACTION_LOG_STORAGE_LIMIT) return null;
+    const simulated = safeClone(remote.stock), changed = new Set(), ids = new Set(previous.map(row => row.id));
+    for (const action of actions.slice().reverse()) {
+      const sku = action.itemName, detail = action.details?.[0];
+      if (action.actionType !== "manual_adjust" || !action.id || ids.has(action.id) ||
+          action.details?.length !== 1 || !Object.hasOwn(simulated, sku) ||
+          detail.itemName !== sku || detail.adjustType !== "manual_adjust" ||
+          ![action.qty, detail.qty, detail.beforeUnits, detail.afterUnits].every(Number.isSafeInteger) ||
+          detail.qty !== action.qty || detail.beforeUnits !== simulated[sku].units ||
+          detail.afterUnits - detail.beforeUnits !== action.qty || !String(detail.reason || "").trim()) return null;
+      ids.add(action.id);
+      changed.add(sku);
+      simulated[sku].units = detail.afterUnits;
+    }
+    for (const [sku, item] of Object.entries(local.stock)) {
+      if (equalJsonValue(item, simulated[sku])) continue;
+      if (!(changed.has(sku) && equalJsonValue(item, {units: simulated[sku].units}))) return null;
+    }
+    return "재고 직접 수정 " + actions.length + "건: " + [...changed].map(sku =>
+      sku + " " + remote.stock[sku].units + " → " + local.stock[sku].units + "개").join(" / ");
+  }
+
   async function saveReviewedPair(files) {
     if (!isEditorSession() || !cloudConflict || supabaseBusy || pendingCloudWrite || localStateLoadFailed) return false;
     const client = getSupabaseClient(), generation = stateEditGeneration;
@@ -2454,7 +2481,7 @@
       problem = "백업 형식 또는 작업 이력이 확인되지 않습니다. 원본을 보관하고 개별 대조하세요.";
       validateBackupState(local.state);
       validateBackupState(db.state);
-      const summary = reviewOrderContinuation(local.state, db.state);
+      const summary = reviewManualContinuation(local.state, db.state) || reviewOrderContinuation(local.state, db.state);
       if (!summary) throw new Error();
       problem = "선택한 백업과 현재 브라우저 내용 또는 권한이 다릅니다. 가져오기로 덮어쓰지 말고 현재 백업을 다시 대조하세요.";
       if (!isEditorSession() || generation !== stateEditGeneration || !equalJsonValue(state, local.state) || differentBusinessFields(buildAppStatePayload("대조"), local.state).length) throw new Error();
@@ -2463,7 +2490,7 @@
       if (error || data?.updated_at !== db.dbUpdatedAt || !equalJsonValue(data?.data?.state ?? data?.data, db.state) ||
           !isEditorSession() || generation !== stateEditGeneration || !equalJsonValue(state, local.state)) throw new Error();
       if (!confirm("현재 브라우저 백업의 변경을 DB에 저장할까요?\n" + summary +
-          "\n주문과 수동 조정이 올바르고 포장박스 수량을 확인한 경우에만 진행하세요. 차감은 다시 실행되지 않습니다. 취소하면 양쪽 모두 그대로입니다.")) return false;
+          "\n표시된 변경이 의도한 작업일 때만 진행하세요. 수량 수정이나 주문 차감은 다시 실행되지 않습니다. 취소하면 양쪽 모두 그대로입니다.")) return false;
       clearTimeout(supabaseSaveTimer);
       remoteStateToken = data.updated_at;
       loadedBaselineRaw = null;
@@ -2504,7 +2531,7 @@
       if (differences.length && (!cloudDirty || !generation || remoteStateToken || pendingCloudWrite || !loadedBaselineRaw ||
           differentBusinessFields(window.RebornLocalStore.parse(loadedBaselineRaw), remote).length)) {
         const labels = {stock:"재고", pallets:"파렛", history:"입출고 이력", productCosts:"원가", appliedOrderFiles:"차감 파일", orderStats:"주문 통계", adminActionLogs:"관리 이력", laborCostRecords:"용역비"};
-        setSyncStatus("bad", "업무 자료 다름", "차이: " + differences.map(key => labels[key] || key).join(", ") + ". 어느 쪽도 변경하지 않았습니다. 브라우저 백업과 DB 대조본을 보관하세요. 브라우저의 추가 주문 차감을 확인했다면 ‘백업 2개 확인 후 브라우저 자료 반영’을 선택하세요.");
+        setSyncStatus("bad", "업무 자료 다름", "차이: " + differences.map(key => labels[key] || key).join(", ") + ". 어느 쪽도 변경하지 않았습니다. 브라우저 백업과 DB 대조본을 보관하세요. 직접 수정 또는 주문 차감 내역을 확인했다면 ‘백업 2개 확인 후 브라우저 자료 반영’을 선택하세요.");
         return false;
       }
       remoteStateToken = data.updated_at;
@@ -6784,7 +6811,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-sync-reviewed-pair-01",
+    cacheVersion: "reborn-manual-sync-fix-01",
     functionCalled: {
       collect: false,
       stockout: false,
@@ -9062,7 +9089,10 @@ function renderInventoryManualAdjustPanel(sku, def, currentUnits) {
       </section>`;
 }
 
-function saveInventoryManualAdjust(sku) {
+let manualAdjustBusy = false;
+
+async function saveInventoryManualAdjust(sku) {
+  if (manualAdjustBusy) return;
   if (!requireEditor("재고 수량 직접 수정")) return;
   const def = INVENTORY_DEFS[sku];
   if (!def) {
@@ -9096,10 +9126,31 @@ function saveInventoryManualAdjust(sku) {
   }
   const prevUnits = Number(state.stock?.[sku]?.units || 0);
   const diffUnits = nextUnits - prevUnits;
+  if (!Number.isSafeInteger(diffUnits)) {
+    alert("재고 변경량이 안전한 정수 범위를 벗어났습니다.");
+    return;
+  }
+  if (supabaseBusy || pendingCloudWrite) {
+    alert("동기화 또는 이전 저장 확인을 마친 뒤 다시 수정하세요. 수량은 변경하지 않았습니다.");
+    return;
+  }
+  manualAdjustBusy = true;
+  try {
+  const before = JSON.stringify(state);
+  if (!remoteStateToken || cloudConflict) {
+    if (!await compareSupabaseBaseline() || cloudDirty || cloudConflict) {
+      alert("DB 기준 확인이 필요합니다. 수량은 변경하지 않았습니다. 데이터·관리에서 현재 백업과 DB 대조본을 확인하세요.");
+      return;
+    }
+  }
+  if (!isEditorSession() || before !== JSON.stringify(state) || supabaseBusy || pendingCloudWrite) {
+    alert("확인 중 자료 또는 권한이 변경되었습니다. 수량은 변경하지 않았습니다.");
+    return;
+  }
   const ok = confirm("재고 수량을 직접 수정합니다. 기존 입고/출고 기록은 삭제되지 않고, 현재 재고 수량만 조정됩니다. 계속하시겠습니까?");
   if (!ok) return;
 
-  state.stock[sku] = { units: nextUnits };
+  state.stock[sku] = { ...state.stock[sku], units: nextUnits };
   addAdminActionLog("manual_adjust", {
     itemName: sku,
     qty: diffUnits,
@@ -9115,10 +9166,13 @@ function saveInventoryManualAdjust(sku) {
       },
     ],
   });
-  saveState({ action: "재고 직접 수정", immediate: true, forceSupabase: true });
+  saveState("재고 직접 수정");
   renderAll();
   openInventoryItemDetail(sku);
-  showToast(`${sku} 재고가 ${number(nextUnits)}개로 수정되었습니다.`);
+  showToast(`${sku} 재고를 ${number(nextUnits)}개로 변경했습니다. DB 저장 결과는 데이터·관리에서 확인하세요.`);
+  } finally {
+    manualAdjustBusy = false;
+  }
 }
 
 function bindInventoryManualAdjustEvents() {
