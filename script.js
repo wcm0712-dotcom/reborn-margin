@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-manual-sync-fix-01";
+  window.__REBORN_LOADED_SCRIPT_VERSION__ = "reborn-sync-recovery-fix-02";
 
   const STORAGE_KEY = "reborn.wms.state.v4.safe";
   const BACKUP_KEY = "reborn.wms.backups.v3";
@@ -2394,8 +2394,7 @@
 
   function reviewOrderContinuation(local, remote) {
     const allowed = ["stock", "history", "appliedOrderFiles", "adminActionLogs", "orderStats"];
-    if (!local.cloudMeta?.writeId || !equalJsonValue(local.cloudMeta, remote.cloudMeta) ||
-        differentBusinessFields(local, remote).some(key => !allowed.includes(key)) ||
+    if (differentBusinessFields(local, remote).some(key => !allowed.includes(key)) ||
         !equalJsonValue(Object.keys(local.stock).sort(), Object.keys(remote.stock).sort())) return null;
     const moves = appendedRecords(local.history, remote.history, 500);
     const files = appendedRecords(local.appliedOrderFiles, remote.appliedOrderFiles, APPLIED_ORDER_HISTORY_LIMIT);
@@ -2412,7 +2411,10 @@
     if (orderActions.length !== 1 || orderActions[0].qty !== file.orderRows || !equalJsonValue(move.details, orderActions[0].details)) return null;
     if (!Array.isArray(move.details) || !move.details.length) return null;
     const delta = new Map(), boxes = [], manual = [];
+    const actionIds = new Set(remote.adminActionLogs.map(row => row.id));
     for (const action of actions.slice().reverse()) {
+      if (!action.id || actionIds.has(action.id)) return null;
+      actionIds.add(action.id);
       if (action === orderActions[0]) {
         for (const item of move.details) {
           if (!Object.hasOwn(remote.stock,item.sku) || item.direction !== "out" || !Number.isSafeInteger(item.units) || item.units <= 0) return null;
@@ -2423,7 +2425,9 @@
       if (action.source === "importBackup" && action.qty === 0) continue;
       if (action.actionType !== "manual_adjust" || action.details?.length !== 1) return null;
       const sku = action.itemName, detail = action.details[0];
-      if (!Object.hasOwn(remote.stock,sku) || !Number.isSafeInteger(action.qty) || detail.itemName !== sku ||
+      if (!Object.hasOwn(remote.stock,sku) || detail.itemName !== sku || detail.adjustType !== "manual_adjust" ||
+          ![action.qty,detail.qty,detail.beforeUnits,detail.afterUnits].every(Number.isSafeInteger) ||
+          detail.qty !== action.qty || !String(detail.reason || "").trim() ||
           detail.beforeUnits !== remote.stock[sku].units + (delta.get(sku) || 0) || detail.afterUnits - detail.beforeUnits !== action.qty) return null;
       delta.set(sku,(delta.get(sku) || 0) + action.qty);
       manual.push(sku + " " + action.qty);
@@ -2433,7 +2437,8 @@
       if (!equalJsonValue({...item,units:prior.units},prior)) return null;
       const remainder = item.units - prior.units - (delta.get(sku) || 0);
       if (!remainder) continue;
-      if (!["박스 소","박스 중","박스 대","박스 특대"].includes(sku) || remainder > 0) return null;
+      if (!["박스 소","박스 중","박스 대","박스 특대"].includes(sku) || !Number.isSafeInteger(remainder) || remainder > 0 ||
+          !Array.isArray(file.majorSummary) || !file.majorSummary.includes(sku + ":" + (-remainder))) return null;
       boxes.push(sku + " " + remainder);
     }
     return [file.fileName + " (" + file.orderRows + "행)", ...manual, ...boxes].join(" / ");
@@ -2482,7 +2487,10 @@
       validateBackupState(local.state);
       validateBackupState(db.state);
       const summary = reviewManualContinuation(local.state, db.state) || reviewOrderContinuation(local.state, db.state);
-      if (!summary) throw new Error();
+      if (!summary) {
+        problem = "두 자료의 차이를 직접 수정 또는 단일 주문 차감 이력과 일치시킬 수 없습니다. 재차 차감하거나 DB 최신값으로 덮어쓰지 말고 두 JSON을 개별 대조하세요.";
+        throw new Error();
+      }
       problem = "선택한 백업과 현재 브라우저 내용 또는 권한이 다릅니다. 가져오기로 덮어쓰지 말고 현재 백업을 다시 대조하세요.";
       if (!isEditorSession() || generation !== stateEditGeneration || !equalJsonValue(state, local.state) || differentBusinessFields(buildAppStatePayload("대조"), local.state).length) throw new Error();
       problem = "현재 DB를 확인하지 못했거나 대조 이후 자료가 바뀌었습니다. 두 자료를 다시 내려받아 대조하세요.";
@@ -6811,7 +6819,7 @@ let outboundTrendDiagnostics = createEmptyOutboundTrendDiagnostics();
 function createEmptyOutboundTrendDiagnostics() {
   return {
     generatedAt: new Date().toISOString(),
-    cacheVersion: "reborn-manual-sync-fix-01",
+    cacheVersion: "reborn-sync-recovery-fix-02",
     functionCalled: {
       collect: false,
       stockout: false,
